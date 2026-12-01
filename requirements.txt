@@ -3,3 +3,5 @@ pandas
 curl_cffi
 streamlit
 finance-datareader
+youtube-transcript-api
+anthropic
