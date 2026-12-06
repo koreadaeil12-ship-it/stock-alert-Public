@@ -37,7 +37,7 @@ with tab_signal:
         queries = watch
         st.caption("관심종목: " + ", ".join(watch))
         with st.expander("✏️ 관심종목 편집"):
-            txt = st.text_area("한 줄에 하나씩 (미국: 티커 · 한국: 종목명 또는 6자리 코드)", "\n".join(watch), height=150)
+            txt = st.text_area("한 줄에 하나씩 (미국: 티커 · 한국: 종목명 또는 6자리 코드 · 코인: 비트코인, ETH)", "\n".join(watch), height=150)
             if st.button("저장", key="save-watch"):
                 items = ba.parse_watchlist(txt)
                 st.session_state["watchlist"] = items
@@ -52,7 +52,7 @@ with tab_signal:
     else:
         with st.form("q"):
             text = st.text_input("종목 (쉼표로 구분)", link_t or "",
-                                 help="미국: 티커 (SOXL, QQQ, NVDA) · 한국: 종목명(현대차) 또는 6자리 코드(005380)")
+                                 help="미국: 티커 (SOXL, QQQ, NVDA) · 한국: 종목명(현대차) 또는 6자리 코드(005380) · 코인: 비트코인, ETH, KRW-XRP")
             go = st.form_submit_button("🔄 지금 확인", type="primary", width="stretch")
         queries = [q.strip() for q in text.split(",") if q.strip()]
         if not queries:
@@ -170,15 +170,28 @@ with tab_signal:
 
         links = {"vix": ba.LINKS["vix"], "fng": s["fng"]["link"], "rsi": ba.rsi_url(s),
                  "osc": ba.chart_url(s["ticker"]), "macd": ba.chart_url(s["ticker"]), "ma": ba.rsi_url(s)}
+        n_days = 120  # 지표 아래 그래프: 최근 약 6개월
+        gidx = pd.DatetimeIndex(s["close_series"].index[-n_days:])
+        gidx = gidx.tz_localize(None) if gidx.tz is not None else gidx
+        last = lambda k: s[k].values[-n_days:]
         for key, grp, label in NAMES:
             body = f"{s['trend']}. {ex['ma200']}" if key == "ma" else ex[key]
             if key == "fng":
                 label = f"공포탐욕지수 ({s['fng']['region']})"
             st.markdown(f"{ICON[s['conds'][key]]} **[{label}]({links[key]})** <small>({grp})</small>  \n{body}",
                         unsafe_allow_html=True)
+            if key == "osc":    # 막대: 0 아래 막대가 짧아지면 반등 조짐
+                st.bar_chart(pd.Series(last("osc_series"), index=gidx, name="MACD 오실레이터"), height=140)
+            elif key == "macd":  # 파란선이 주황선을 위로 뚫으면 골든크로스
+                st.line_chart(pd.DataFrame({"MACD": last("macd_series"), "시그널": last("signal_series")},
+                                           index=gidx), color=["#1f77b4", "#ff7f0e"], height=150)
+            elif key == "ma":    # 종가와 200일선
+                st.line_chart(pd.DataFrame({"종가": last("close_series"), "200일선": last("ma200_series")},
+                                           index=gidx), color=["#1f77b4", "#ff7f0e"], height=170)
         st.caption("지표 이름을 누르면 출처 사이트가 열립니다. RSI는 investing.com 기술적 분석 페이지에서 "
                    "시간 단위를 '일간'으로 고르면 같은 RSI(14)를 볼 수 있고, OSC·MACD는 TradingView 차트의 "
-                   "'지표' 메뉴에서 MACD를 추가하면 됩니다.")
+                   "'지표' 메뉴에서 MACD를 추가하면 됩니다. 코인은 업비트·TradingView에서 확인합니다. "
+                   "그래프는 최근 약 6개월입니다.")
         for n in ex["notes"]:
             st.caption("ℹ️ " + n)
 
