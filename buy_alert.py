@@ -5,18 +5,20 @@
 판정 구조: '거시 필터' 통과 후 '미시 신호'를 단계별로 확인
   [거시 필터 — 둘 다 충족해야 통과]
     ① VIX (investing.com)               >= VIX_THRESHOLD
-    ② CNN Fear & Greed Index            <= FNG_THRESHOLD
+    ② 공포탐욕지수                      <= FNG_THRESHOLD   (미국 종목: CNN / 한국 종목: feargreed.co.kr)
   [미시 신호 — 보통 이 순서로 나타남]
     ③ RSI 과매도   : 최근 RSI_LOOKBACK 거래일 안에 RSI <= RSI_THRESHOLD   (선행)
     ④ MACD OSC 반등: OSC 가 OSC_RISE_DAYS 일 연속 상승 (0 아래면 바닥 신호)  (하락 힘 약해짐)
     ⑤ MACD 골든크로스: 최근 MACD_LOOKBACK 거래일 안                     (상승 전환 확인, 후행)
+  [추세 — 6번째 조건]
+    ⑥ 200일선: 200일 이동평균선이 최근 MA_SLOPE_DAYS 거래일 동안 오르는 중 (MA_RULE로 '주가가 위'로 바꿀 수 있음)
+  점수 = 6개 중 충족 개수 (N/6). 6/6 = 강한 매수. 재돌파·이탈 날엔 따로 알림
 
 알림
   - 매수 알림: 거시 필터 통과 + 미시 신호 MICRO_MIN 개 이상
                (ALERT_ONLY_ON_CHANGE=True면 어제보다 신호가 늘어난 날에만)
   - 추세 전환 알림: 가장 최근 거래일에 MACD 골든/데드크로스 발생
 
-추세 참고: 200일 이동평균선 위/아래와 기울기로 장기 추세 표시, 재돌파·이탈 시 알림 (점수에는 미포함)
 금 시세(참고 지표): 국제 금·환율·국내 금으로 금 김치 프리미엄 계산 (점수에는 미포함)
 
 실행:  python buy_alert.py            # 알림 조건일 때만 텔레그램 전송
@@ -77,16 +79,17 @@ RSI_LOOKBACK = 5              # 과매도를 '최근 며칠 안에 찍었는지'
 MACD_FAST, MACD_SLOW, MACD_SIGNAL = 12, 26, 9
 OSC_RISE_DAYS = 2             # OSC가 며칠 연속 올라가면 '반등'으로 볼지
 MACD_LOOKBACK = 3             # 골든크로스를 최근 며칠 안까지 인정할지
-# 추세 참고 (점수에는 포함하지 않음)
+# 추세 조건 (6번째 조건)
 MA_LONG = 200                 # 장기 이동평균선 (거래일)
 MA_SLOPE_DAYS = 20            # 200일선이 오르는지/내리는지 볼 기간 (거래일)
+MA_RULE = "slope"             # ✅ 기준 — "slope": 200일선이 오르는 중 / "above": 주가가 200일선 위
 # 행동 가이드 (신호 개수 → 진입 비중, 버티기, 손절) — 기본값은 예시이니 본인 기준으로 바꾸세요
-ENTRY_PLAN = {                # 거시 필터 통과 시, 점수(N/5) → (신호 강도, 계획 투자금 중 누적 진입 비중 %)
-    5: ("강한 매수", 100),
-    4: ("매수", 50),
-    3: ("관심", 0),
-}
-DOWNTREND_SIZE_FACTOR = 0.5   # 200일선 아래 장기 하락 추세면 진입 비중에 곱할 값 (1 = 줄이지 않음)
+ENTRY_PLAN = {                # 거시 필터 통과 + 종목 신호 MICRO_MIN개 이상일 때,
+    6: ("강한 매수", 100),    #   점수(N/6) → (신호 강도, 계획 투자금 중 누적 진입 비중 %)
+    5: ("매수", 60),
+    4: ("분할 매수", 30),
+}                             # 거시 필터는 통과했지만 종목 신호가 모자라면 '관심'(0%), 거시 미통과면 '관망'(0%)
+DOWNTREND_SIZE_FACTOR = 1.0   # 장기 하락 추세면 진입 비중에 곱할 값 (200일선이 점수에 들어가 기본은 1 = 줄이지 않음)
 STOP_LOOKBACK = 20            # 손절 기준: 최근 며칠 저점 (거래일, 오늘 제외)
 STOP_BUFFER = 3.0             # 손절 기준: 그 저점보다 몇 % 아래
 STOP_WARN = 3.0               # 손절 기준까지 이만큼(%) 남으면 '주의'
@@ -116,6 +119,7 @@ TROY_OUNCE_G = 31.1035
 # 지표 이름을 누르면 직접 확인할 수 있는 출처 사이트
 LINKS = {"vix": INVESTING_VIX_URL,
          "fng": "https://edition.cnn.com/markets/fear-and-greed",
+         "fng_kr": "https://feargreed.co.kr/",
          "gold": "https://goldkimp.com/"}
 STAGES = {0: "대기 — 종목 신호 없음", 1: "1단계 관심", 2: "2단계 매수 준비", 3: "3단계 상승 확인"}
 
@@ -163,6 +167,17 @@ def fetch_vix():
     except Exception as e:
         errors.append(f"Yahoo: {e}")
     raise RuntimeError("VIX 조회 실패 — " + " | ".join(errors))
+
+
+KR_FNG_API = "https://feargree-api.vercel.app/api"   # feargreed.co.kr 이 화면에 쓰는 데이터 주소
+
+
+def fetch_fear_greed_kr():
+    """한국(KOSPI·KOSDAQ) 공포탐욕지수 → (점수 0~100, 등급). feargreed.co.kr 에서 가져옴."""
+    j = _get(KR_FNG_API, headers={"Referer": "https://feargreed.co.kr/",
+                                  "Origin": "https://feargreed.co.kr"}).json()
+    kr = j["kr"]
+    return float(kr["score"]), str(kr["label"])
 
 
 def fetch_fear_greed():
@@ -448,19 +463,43 @@ def micro_signals(close: pd.Series) -> dict:
     }
 
 
+def is_korean(ticker: str) -> bool:
+    return ticker.endswith((".KS", ".KQ"))
+
+
+def fng_for(ticker: str, macro: dict) -> dict:
+    """종목에 맞는 공포탐욕지수: 한국 종목은 feargreed.co.kr(한국), 그 외는 CNN(미국).
+    한국 지수를 못 가져오면 CNN 값으로 대신하고 그렇게 표시."""
+    if is_korean(ticker):
+        if macro.get("fng_kr") is not None:
+            return {"value": macro["fng_kr"], "rating": macro["fng_kr_rating"], "region": "한국",
+                    "src": "feargreed.co.kr", "link": LINKS["fng_kr"]}
+        if macro.get("fng") is not None:
+            return {"value": macro["fng"], "rating": macro["fng_rating"], "region": "미국",
+                    "src": "CNN (한국 지수 조회 실패로 대체)", "link": LINKS["fng"]}
+        return {"value": None, "rating": macro.get("fng_kr_rating"), "region": "한국",
+                "src": "feargreed.co.kr", "link": LINKS["fng_kr"]}
+    return {"value": macro.get("fng"), "rating": macro.get("fng_rating"), "region": "미국",
+            "src": "CNN", "link": LINKS["fng"]}
+
+
 def analyze_stock(name, ticker, close: pd.Series, macro: dict) -> dict:
     today = micro_signals(close)
     yday = micro_signals(close.iloc[:-1])          # 어제 기준 (신호가 새로 생겼는지 비교용)
-    vix, fng = macro["vix"], macro["fng"]
+    vix = macro["vix"]
+    fg = fng_for(ticker, macro)
+    fng = fg["value"]
     macro_conds = {"vix": None if vix is None else vix >= VIX_THRESHOLD,
                    "fng": None if fng is None else fng <= FNG_THRESHOLD}
     macro_ok = all(bool(v) for v in macro_conds.values())  # 조회 실패(None)는 미통과
     n_micro = sum(today["micro"].values())
     n_micro_yday = sum(yday["micro"].values())
-    conds = {**macro_conds, **today["micro"]}
+    mt = ma_trend(close)
+    ma_ok = None if mt["ma200"] is None else (mt["ma_slope_up"] if MA_RULE == "slope" else mt["above_ma"])
+    conds = {**macro_conds, **today["micro"], "ma": ma_ok}
     buy = macro_ok and n_micro >= MICRO_MIN and (
         not ALERT_ONLY_ON_CHANGE or n_micro > n_micro_yday)
-    return {**today, **ma_trend(close), "name": name, "ticker": ticker, "close_series": close,
+    return {**today, **mt, "fng": fg, "name": name, "ticker": ticker, "close_series": close,
             "close": float(close.iloc[-1]), "date": close.index[-1].strftime("%Y-%m-%d"),
             "chg": float(close.iloc[-1] / close.iloc[-2] - 1) * 100,
             "conds": conds, "macro_ok": macro_ok,
@@ -489,6 +528,10 @@ def evaluate(queries=None) -> dict:
         macro["fng"], macro["fng_rating"] = fetch_fear_greed()
     except Exception as e:
         macro["fng"], macro["fng_rating"] = None, str(e)
+    try:
+        macro["fng_kr"], macro["fng_kr_rating"] = fetch_fear_greed_kr()
+    except Exception as e:
+        macro["fng_kr"], macro["fng_kr_rating"] = None, str(e)
 
     stocks = []
     for q in (queries or WATCHLIST):
@@ -515,7 +558,12 @@ def _stop_price(close: pd.Series) -> float:
 def action_guide(s: dict) -> dict:
     """신호 개수에 따른 신호 강도, 진입 비중, 버티기, 손절 필요성 (규칙 기반 참고용)"""
     close = s["close_series"]
-    label, pct = ENTRY_PLAN.get(s["score"], ("관망", 0)) if s["macro_ok"] else ("관망", 0)
+    if not s["macro_ok"]:
+        label, pct = "관망", 0
+    elif s["n_micro"] < MICRO_MIN:
+        label, pct = "관심", 0
+    else:
+        label, pct = ENTRY_PLAN.get(s["score"], ("관심", 0))
     downtrend = s["trend"] == "장기 하락 추세"
     if pct and downtrend and DOWNTREND_SIZE_FACTOR < 1:
         pct = round(pct * DOWNTREND_SIZE_FACTOR)
@@ -543,7 +591,7 @@ def action_guide(s: dict) -> dict:
         hold.append("오늘 200일선을 이탈했으니 비중 축소를 검토합니다.")
     if s["rsi"] >= OVERBOUGHT_RSI:
         hold.append(f"RSI {OVERBOUGHT_RSI} 이상 과열이라 일부 차익 실현을 검토할 만합니다.")
-    return {"label": label, "pct": pct, "strong": s["macro_ok"] and s["score"] == 5,
+    return {"label": label, "pct": pct, "strong": s["macro_ok"] and s["score"] == s["total"],
             "entry": f"계획한 투자금의 누적 {pct}%까지" if pct else "새로 사지 않음",
             "hold": " ".join(hold), "stop": stop, "stop_dist": dist,
             "stop_level": level, "stop_why": why, "stop_broke_today": broke and not broke_y}
@@ -564,7 +612,7 @@ def explain(s: dict, mc: dict) -> dict:
     else:
         out["vix"] = f"{v:.1f}, 평온한 시장입니다. '공포에 산다'는 전략으로는 기다릴 때입니다."
 
-    f = mc["fng"]
+    f = s["fng"]["value"]
     if f is None:
         out["fng"] = "조회 실패 — 거시 판단을 보류합니다."
     else:
@@ -575,7 +623,8 @@ def explain(s: dict, mc: dict) -> dict:
                 "중립": "심리가 한쪽으로 쏠리지 않았습니다.",
                 "탐욕": "낙관이 커진 상태로, 싸게 살 기회는 적습니다.",
                 "극단적 탐욕": "과열에 가까워 추격 매수를 조심할 때입니다."}[band]
-        out["fng"] = f"{f:.0f}점, {band}. {tail}"
+        out["fng"] = f"{s['fng']['region']} 지수 {f:.0f}점, {band}. {tail}" + (
+            " (한국 지수를 못 가져와 미국 CNN 값으로 대신했습니다.)" if "대체" in s["fng"]["src"] else "")
 
     r, m = s["rsi"], s["rsi_min"]
     if r <= RSI_THRESHOLD:
@@ -627,6 +676,9 @@ def explain(s: dict, mc: dict) -> dict:
         nxt = f"다음으로 볼 것: OSC 막대가 {OSC_RISE_DAYS}일 연속 짧아지는지(하락 힘 약화)."
     else:
         nxt = "다음으로 볼 것: MACD 골든크로스(상승 전환 확인)."
+    if s["ma200"] is not None and not (s["ma_slope_up"] if MA_RULE == "slope" else s["above_ma"]):
+        nxt += (" 200일선이 내려가는 중이라 장기 추세는 약합니다." if MA_RULE == "slope"
+                else " 주가가 200일선 아래라 장기 추세는 약합니다.")
     out["summary"] = nxt
 
     if s["ma200"] is None:
@@ -656,7 +708,7 @@ def explain(s: dict, mc: dict) -> dict:
 
 
 # ---------------------------- 메시지 ----------------------------
-LABELS = {"rsi": "RSI 과매도", "osc": "MACD OSC 반등", "macd": "MACD 골든크로스"}
+LABELS = {"rsi": "RSI 과매도", "osc": "MACD OSC 반등", "macd": "MACD 골든크로스", "ma": "200일선 상승"}
 
 
 def fmt_price(ticker, v):
@@ -699,8 +751,6 @@ def build_message(result: dict, html: bool = False, titles=None):
     body = []
     vix_line = (f"{mc['vix']:.2f} (≥{VIX_THRESHOLD:g}) — {mc['vix_src']}"
                 if mc["vix"] is not None else f"조회 실패 — {mc['vix_src']}")
-    fng_line = (f"{mc['fng']:.0f} {mc['fng_rating']} (≤{FNG_THRESHOLD})"
-                if mc["fng"] is not None else f"조회 실패 — {mc['fng_rating']}")
     for s in result["stocks"]:
         if s.get("error"):
             body += [f"■ {E(s['name'])} ({E(s['ticker'])}) 조회 실패 ⚠️ — {E(s['error'])}", ""]
@@ -711,13 +761,15 @@ def build_message(result: dict, html: bool = False, titles=None):
                  f" {s['score']}/{s['total']} 충족 · {E(s['stage'])}",
                  f" [거시 필터] {_m(s['macro_ok'])}",
                  f"  {_m(c['vix'])} {A('VIX', LINKS['vix'])} {E(vix_line)}",
-                 f"  {_m(c['fng'])} {A('Fear&Greed', LINKS['fng'])} {E(fng_line)}",
+                 f"  {_m(c['fng'])} {A('공포탐욕(' + s['fng']['region'] + ')', s['fng']['link'])} "
+                 + (E(f"{s['fng']['value']:.0f} {s['fng']['rating']} (≤{FNG_THRESHOLD}) — {s['fng']['src']}")
+                    if s["fng"]["value"] is not None else E(f"조회 실패 — {s['fng']['rating']}")),
                  f" [미시 신호] {s['n_micro']}/3 (어제 {s['n_micro_yday']}/3)",
                  f"  {_m(c['rsi'])} {A('RSI', rsi_url(s))} {s['rsi']:.1f}, "
                  f"최근 {RSI_LOOKBACK}일 최저 {s['rsi_min']:.1f} (≤{RSI_THRESHOLD:g})",
                  f"  {_m(c['osc'])} {A('OSC', chart_url(t))} {E(osc_text(s))}",
                  f"  {_m(c['macd'])} {A('MACD', chart_url(t))} {E(trend_text(s))}",
-                 f" [추세 참고] {A('200일선', rsi_url(s))} {E(s['trend'])}"
+                 f" [추세] {_m(c['ma'])} {A('200일선', rsi_url(s))} {E(s['trend'])}"
                  + (f" · 주가 {s['ma_gap']:+.1f}%" if s["ma_gap"] is not None else ""),
                  f" 👉 {E(s['explain']['summary'])}",
                  f" [행동 가이드] {E(s['guide']['label'])} · 진입: {E(s['guide']['entry'])}",
@@ -788,14 +840,16 @@ def collect_events(result: dict, state: dict) -> list:
             continue
         t, n, g, d = s["ticker"], s["name"], s["guide"], s["date"]
         prev = state["stocks"].get(t)
-        if prev and prev.get("score") != s["score"]:
+        same_scale = prev and prev.get("total", 5) == s["total"]   # 조건 수가 바뀐 직후엔 비교하지 않음
+        if same_scale and prev.get("score") != s["score"]:
             up = s["score"] > prev["score"]
+            tot = s["total"]
             ev.append({"key": f"{t}|{d}|score|{s['score']}", "priority": 4 if up else 3,
-                       "title": f"{'⬆️' if up else '⬇️'} {n}: 충족 {prev['score']}/5 → {s['score']}/5 · {g['label']}"})
+                       "title": f"{'⬆️' if up else '⬇️'} {n}: 충족 {prev['score']}/{tot} → {s['score']}/{tot} · {g['label']}"})
         if g["strong"]:
             if not (prev or {}).get("strong"):
                 ev.append({"key": f"{t}|{d}|strong", "priority": 5,
-                           "title": f"🔥 강한 매수 신호: {n} — 5/5 모두 충족 · 진입 {g['pct']}%"})
+                           "title": f"🔥 강한 매수 신호: {n} — {s['total']}/{s['total']} 모두 충족 · 진입 {g['pct']}%"})
         elif s["buy"]:
             new = ", ".join(LABELS[k] for k in s["new_signals"])
             ev.append({"key": f"{t}|{d}|buy|{s['n_micro']}", "priority": 4,
@@ -819,7 +873,8 @@ def collect_events(result: dict, state: dict) -> list:
 def remember(result: dict, state: dict, sent_events: list):
     for s in result["stocks"]:
         if not s.get("error"):
-            state["stocks"][s["ticker"]] = {"score": s["score"], "strong": s["guide"]["strong"],
+            state["stocks"][s["ticker"]] = {"score": s["score"], "total": s["total"],
+                                            "strong": s["guide"]["strong"],
                                             "stop_level": s["guide"]["stop_level"], "date": s["date"]}
     state["sent"] += [e["key"] for e in sent_events]
 

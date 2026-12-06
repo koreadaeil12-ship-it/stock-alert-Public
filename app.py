@@ -81,15 +81,17 @@ with tab_signal:
     mc = res["macro"]
     with st.expander("신호 개수별 행동 기준표"):
         st.dataframe(pd.DataFrame(
-            [{"충족": f"{k}/5", "신호 강도": v[0], "진입 비중(누적)": f"{v[1]}%"} for k, v in ba.ENTRY_PLAN.items()]
-            + [{"충족": "그 외 · 시장 공포 아님", "신호 강도": "관망", "진입 비중(누적)": "0%"}]),
+            [{"충족": f"{k}/6", "신호 강도": v[0], "진입 비중(누적)": f"{v[1]}%"} for k, v in ba.ENTRY_PLAN.items()]
+            + [{"충족": "시장 공포지만 종목 신호 부족", "신호 강도": "관심", "진입 비중(누적)": "0%"},
+               {"충족": "시장 공포 아님", "신호 강도": "관망", "진입 비중(누적)": "0%"}]),
             hide_index=True, width="stretch")
-        st.caption(f"200일선 아래 장기 하락 추세면 진입 비중 × {ba.DOWNTREND_SIZE_FACTOR:g} · "
+        st.caption(f"조건 6개: VIX · 공포지수 · RSI · OSC · MACD · 200일선 · 진입은 종목 신호(RSI·OSC·MACD) "
+                   f"{ba.MICRO_MIN}개 이상일 때부터 · "
                    f"손절 기준가 = 최근 {ba.STOP_LOOKBACK}거래일 저점 − {ba.STOP_BUFFER:g}% · "
                    "비중은 '이 종목에 쓰기로 정한 금액' 중 누적으로 들어갈 몫입니다.")
     ICON = {True: "✅", False: "❌", None: "⚠️"}
     st.caption(f"기준 시각 {mc['now']:%Y-%m-%d %H:%M:%S} KST · 5분 캐시 · "
-               "순서: 시장 공포(VIX·공포지수) → RSI 과매도 → OSC 반등 → MACD 골든크로스")
+               "순서: 시장 공포(VIX·공포지수) → RSI 과매도 → OSC 반등 → MACD 골든크로스 · 200일선은 장기 추세 확인")
 
     # 금 시세 (참고 지표)
     g = res.get("gold") or {}
@@ -136,7 +138,8 @@ with tab_signal:
 
     NAMES = [("vix", "거시", "VIX (시장 변동성)"), ("fng", "거시", "공포탐욕지수"),
              ("rsi", "미시①", f"RSI({ba.RSI_PERIOD}) 과매도"), ("osc", "미시②", "MACD 오실레이터 반등"),
-             ("macd", "미시③", "MACD 골든크로스")]
+             ("macd", "미시③", "MACD 골든크로스"), ("ma", "추세", "200일 이동평균선 상승" if ba.MA_RULE == "slope"
+                                                         else "주가가 200일선 위")]
 
     for s in res["stocks"]:
         st.divider()
@@ -165,17 +168,17 @@ with tab_signal:
             st.caption(f"손절 기준가 = 최근 {ba.STOP_LOOKBACK}거래일 저점에서 {ba.STOP_BUFFER:g}% 아래 · "
                        "규칙으로 계산한 참고값이며 투자 조언이 아닙니다.")
 
-        links = {"vix": ba.LINKS["vix"], "fng": ba.LINKS["fng"], "rsi": ba.rsi_url(s),
-                 "osc": ba.chart_url(s["ticker"]), "macd": ba.chart_url(s["ticker"])}
+        links = {"vix": ba.LINKS["vix"], "fng": s["fng"]["link"], "rsi": ba.rsi_url(s),
+                 "osc": ba.chart_url(s["ticker"]), "macd": ba.chart_url(s["ticker"]), "ma": ba.rsi_url(s)}
         for key, grp, label in NAMES:
-            st.markdown(f"{ICON[s['conds'][key]]} **[{label}]({links[key]})** <small>({grp})</small>  \n{ex[key]}",
+            body = f"{s['trend']}. {ex['ma200']}" if key == "ma" else ex[key]
+            if key == "fng":
+                label = f"공포탐욕지수 ({s['fng']['region']})"
+            st.markdown(f"{ICON[s['conds'][key]]} **[{label}]({links[key]})** <small>({grp})</small>  \n{body}",
                         unsafe_allow_html=True)
         st.caption("지표 이름을 누르면 출처 사이트가 열립니다. RSI는 investing.com 기술적 분석 페이지에서 "
                    "시간 단위를 '일간'으로 고르면 같은 RSI(14)를 볼 수 있고, OSC·MACD는 TradingView 차트의 "
                    "'지표' 메뉴에서 MACD를 추가하면 됩니다.")
-        trend_icon = {True: "🔼", False: "🔽", None: "➖"}[s["above_ma"]]
-        st.markdown(f"{trend_icon} **[200일 이동평균선]({ba.rsi_url(s)})** <small>(추세 참고 · 점수 미포함)</small>"
-                    f"  \n{s['trend']}. {ex['ma200']}", unsafe_allow_html=True)
         for n in ex["notes"]:
             st.caption("ℹ️ " + n)
 
