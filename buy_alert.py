@@ -71,7 +71,8 @@ def load_watchlist() -> list:
 WATCHLIST = load_watchlist()
 # 거시 필터
 VIX_THRESHOLD = 25.0          # 20 미만 평온 / 20~30 불안 / 30 이상 패닉
-FNG_THRESHOLD = 44            # 44 이하 = Fear, 24 이하 = Extreme Fear
+FNG_THRESHOLD = 44            # 44 이하 = Fear, 24 이하 = Extreme Fear (주식: CNN·feargreed.co.kr)
+CRYPTO_FNG_THRESHOLD = 39     # 암호화폐: 업비트 코인별 지수 39 이하 = 공포 (0~19 매우 공포, 20~39 공포)
 # 미시 신호
 RSI_PERIOD = 14
 RSI_THRESHOLD = 30.0
@@ -120,6 +121,7 @@ TROY_OUNCE_G = 31.1035
 LINKS = {"vix": INVESTING_VIX_URL,
          "fng": "https://edition.cnn.com/markets/fear-and-greed",
          "fng_kr": "https://feargreed.co.kr/",
+         "fng_crypto": "https://datalab.upbit.com/insight/fear-greed-index",
          "gold": "https://goldkimp.com/"}
 STAGES = {0: "대기 — 종목 신호 없음", 1: "1단계 관심", 2: "2단계 매수 준비", 3: "3단계 상승 확인"}
 
@@ -302,8 +304,116 @@ def explain_gold(g: dict) -> str:
             "국내 수요가 몰린 상태라 지금 국내에서 사면 웃돈을 내는 셈입니다.")
 
 
+# ---------------------------- 암호화폐 (업비트 원화마켓) ----------------------------
+COIN_ALIASES = {  # 이름·별칭 → 심볼 (그 밖의 코인은 업비트 목록에서 찾거나 'KRW-심볼'로 입력)
+    "비트코인": "BTC", "이더리움": "ETH", "리플": "XRP", "엑스알피": "XRP", "솔라나": "SOL",
+    "도지": "DOGE", "도지코인": "DOGE", "에이다": "ADA", "트론": "TRX", "아발란체": "AVAX",
+    "체인링크": "LINK", "폴카닷": "DOT", "시바이누": "SHIB", "수이": "SUI", "비트코인캐시": "BCH",
+    "이더리움클래식": "ETC", "스텔라루멘": "XLM", "헤데라": "HBAR", "니어프로토콜": "NEAR", "앱토스": "APT",
+    "BITCOIN": "BTC", "ETHEREUM": "ETH", "SOLANA": "SOL", "DOGECOIN": "DOGE",
+}
+# 심볼만 입력해도 코인으로 볼 목록 (META·T·STX처럼 미국 주식 티커와 겹치는 심볼은 'KRW-심볼'로 입력)
+POPULAR_COINS = {"BTC", "ETH", "XRP", "SOL", "DOGE", "ADA", "TRX", "AVAX", "LINK", "DOT", "SHIB", "SUI",
+                 "BCH", "ETC", "XLM", "HBAR", "NEAR", "APT", "PEPE", "ONDO", "ENA", "WLD", "USDT"}
+UPBIT_API = "https://api.upbit.com/v1"
+
+
+def is_crypto(ticker: str) -> bool:
+    return ticker.startswith("KRW-")
+
+
+def _upbit_markets() -> dict:
+    """업비트 원화마켓 목록 → {한글이름/영문이름/심볼(대문자): 'KRW-심볼'}"""
+    global _MARKETS
+    try:
+        return _MARKETS
+    except NameError:
+        pass
+    m = {}
+    try:
+        for x in _get(f"{UPBIT_API}/market/all?isDetails=false").json():
+            if x["market"].startswith("KRW-"):
+                sym = x["market"][4:]
+                m[x["korean_name"].replace(" ", "")] = x["market"]
+                m[x["english_name"].upper().replace(" ", "")] = x["market"]
+                m[sym] = x["market"]
+    except Exception:
+        pass
+    _MARKETS = m
+    return m
+
+
+def resolve_coin(q: str):
+    """입력이 코인이면 'KRW-심볼', 아니면 None"""
+    u = q.strip().upper().replace(" ", "")
+    if u.startswith("KRW-"):
+        return u
+    for suffix in ("/KRW", "-KRW", "KRW"):
+        if u.endswith(suffix) and len(u) > len(suffix):
+            return "KRW-" + u[: -len(suffix)].rstrip("-/")
+    if u in COIN_ALIASES or q.strip() in COIN_ALIASES:
+        return "KRW-" + COIN_ALIASES.get(u, COIN_ALIASES.get(q.strip()))
+    if u in POPULAR_COINS:
+        return "KRW-" + u
+    if re.search(r"[가-힣]", q):  # 업비트 한글 이름 (예: 체인링크, 이캐시)
+        return _upbit_markets().get(q.replace(" ", ""))
+    return None
+
+
+def fetch_crypto_close(market: str, days: int = 400) -> pd.Series:
+    """업비트 일봉 종가 (원화, 한국시간 09시 기준 하루). 한 번에 200개씩 받아 이어 붙임."""
+    rows, to = [], None
+    while len(rows) < days:
+        url = f"{UPBIT_API}/candles/days?market={market}&count=200" + (f"&to={to}" if to else "")
+        part = _get(url).json()
+        if not isinstance(part, list) or not part:
+            break
+        rows += part
+        to = part[-1]["candle_date_time_utc"].replace("T", " ")
+        if len(part) < 200:
+            break
+    if not rows:
+        raise RuntimeError(f"{market}: 업비트 시세 없음 (코인 이름이나 심볼을 확인하세요)")
+    s = pd.Series({pd.Timestamp(r["candle_date_time_kst"][:10]): float(r["trade_price"]) for r in rows})
+    s = s.sort_index()
+    if len(s) < MACD_SLOW + MACD_SIGNAL + 10:
+        raise RuntimeError(f"{market}: 가격 데이터 부족 ({len(s)}일)")
+    return s
+
+
+UPBIT_FNG_BANDS = ["매우 공포", "공포", "중립", "탐욕", "매우 탐욕"]
+
+
+def fetch_fear_greed_coin(symbol: str):
+    """업비트 데이터랩 코인별 공포/탐욕 지수 → (점수 0~100, 등급).
+    페이지의 '현재 지수 <등급> - <점수>' 부분을 읽음."""
+    html_text = _get(f"https://datalab.upbit.com/assets/{symbol}/fear-greed-index",
+                     headers={"Referer": "https://datalab.upbit.com/"}).text
+    text = re.sub(r"<[^>]+>", " ", html_text)
+    text = re.sub(r"\s+", " ", _html.unescape(text))
+    bands = "|".join(sorted(UPBIT_FNG_BANDS, key=len, reverse=True))
+    m = re.search(rf"현재 지수\s*({bands})\s*-\s*(\d{{1,3}})", text)
+    if m:
+        return float(m.group(2)), m.group(1)
+    for key in ("fearGreedIndex", "fear_greed_index", "fearGreed", "currentIndex"):  # 페이지 속 데이터
+        m = re.search(rf'"{key}"\s*:\s*\{{?[^0-9]{{0,40}}?(\d{{1,3}}(?:\.\d+)?)', html_text)
+        if m:
+            v = float(m.group(1))
+            return v, UPBIT_FNG_BANDS[min(int(v // 20), 4)]
+    raise RuntimeError("업비트 데이터랩 페이지에서 지수를 찾지 못함")
+
+
+def fetch_fear_greed_crypto_market():
+    """암호화폐 전체 공포탐욕지수 (alternative.me) — 업비트 코인별 지수를 못 가져올 때 대신 사용"""
+    d = _get("https://api.alternative.me/fng/?limit=1").json()["data"][0]
+    v = float(d["value"])
+    return v, UPBIT_FNG_BANDS[min(int(v // 20), 4)]
+
+
 def quote_url(ticker):
-    """종목 시세 페이지 (한국: 네이버 증권, 미국: Yahoo Finance)"""
+    """종목 시세 페이지 (한국: 네이버 증권, 미국: Yahoo Finance, 코인: 업비트)"""
+    if is_crypto(ticker):
+        return f"https://upbit.com/exchange?code=CRIX.UPBIT.{ticker}"
     if ticker.endswith((".KS", ".KQ")):
         return f"https://m.stock.naver.com/domestic/stock/{ticker.split('.')[0]}/total"
     return f"https://finance.yahoo.com/quote/{ticker}/"
@@ -335,7 +445,9 @@ def investing_page(ticker):
 
 
 def rsi_url(s):
-    """RSI를 직접 확인할 investing.com 기술적 분석 페이지 (못 찾으면 검색 결과)"""
+    """RSI를 직접 확인할 investing.com 기술적 분석 페이지 (못 찾으면 검색 결과, 코인은 TradingView)"""
+    if is_crypto(s["ticker"]):
+        return chart_url(s["ticker"])
     page = s.get("investing_page")
     if page:
         return page + "-technical"
@@ -344,6 +456,8 @@ def rsi_url(s):
 
 def chart_url(ticker):
     """RSI·MACD를 직접 확인할 차트 (TradingView)"""
+    if is_crypto(ticker):
+        return f"https://www.tradingview.com/chart/?symbol=UPBIT%3A{ticker[4:]}KRW"
     if ticker.endswith((".KS", ".KQ")):
         return f"https://www.tradingview.com/chart/?symbol=KRX%3A{ticker.split('.')[0]}"
     return f"https://www.tradingview.com/chart/?symbol={ticker}"
@@ -353,6 +467,10 @@ def resolve(query: str):
     """사용자 입력 → (표시 이름, 후보 야후 티커 목록)"""
     q = query.strip()
     code = None
+    if q not in KR_NAMES:
+        coin = resolve_coin(q)
+        if coin:
+            return q, [coin]
     if re.fullmatch(r"\d{6}", q):
         code = q
     elif re.search(r"[가-힣]", q) or q in KR_NAMES:
@@ -374,6 +492,15 @@ def resolve(query: str):
 
 
 def fetch_close(ticker: str) -> pd.Series:
+    if is_crypto(ticker):
+        try:
+            return fetch_crypto_close(ticker)
+        except Exception as e:  # 업비트가 안 되면 Yahoo의 원화 시세로 대체
+            import yfinance as yf
+            close = yf.Ticker(f"{ticker[4:]}-KRW").history(period="2y")["Close"].dropna()
+            if len(close) < MACD_SLOW + MACD_SIGNAL + 10:
+                raise RuntimeError(f"{ticker}: 시세 조회 실패 ({e})")
+            return close
     import yfinance as yf
     close = yf.Ticker(ticker).history(period="2y", interval="1d")["Close"].dropna()
     if len(close) < MACD_SLOW + MACD_SIGNAL + 10:
@@ -470,17 +597,33 @@ def is_korean(ticker: str) -> bool:
 def fng_for(ticker: str, macro: dict) -> dict:
     """종목에 맞는 공포탐욕지수: 한국 종목은 feargreed.co.kr(한국), 그 외는 CNN(미국).
     한국 지수를 못 가져오면 CNN 값으로 대신하고 그렇게 표시."""
+    if is_crypto(ticker):
+        sym = ticker[4:]
+        cache = macro.setdefault("fng_coin", {})
+        if sym not in cache:
+            try:
+                v, label = fetch_fear_greed_coin(sym)
+                cache[sym] = {"value": v, "rating": label, "src": f"업비트 데이터랩 {sym}"}
+            except Exception as e:
+                try:
+                    v, label = fetch_fear_greed_crypto_market()
+                    cache[sym] = {"value": v, "rating": label,
+                                  "src": "alternative.me 암호화폐 전체 (업비트 코인별 지수 조회 실패로 대체)"}
+                except Exception:
+                    cache[sym] = {"value": None, "rating": str(e), "src": f"업비트 데이터랩 {sym}"}
+        return {**cache[sym], "region": f"업비트 {sym}", "threshold": CRYPTO_FNG_THRESHOLD,
+                "link": f"https://datalab.upbit.com/assets/{sym}/fear-greed-index"}
     if is_korean(ticker):
         if macro.get("fng_kr") is not None:
             return {"value": macro["fng_kr"], "rating": macro["fng_kr_rating"], "region": "한국",
-                    "src": "feargreed.co.kr", "link": LINKS["fng_kr"]}
+                    "src": "feargreed.co.kr", "link": LINKS["fng_kr"], "threshold": FNG_THRESHOLD}
         if macro.get("fng") is not None:
             return {"value": macro["fng"], "rating": macro["fng_rating"], "region": "미국",
-                    "src": "CNN (한국 지수 조회 실패로 대체)", "link": LINKS["fng"]}
+                    "src": "CNN (한국 지수 조회 실패로 대체)", "link": LINKS["fng"], "threshold": FNG_THRESHOLD}
         return {"value": None, "rating": macro.get("fng_kr_rating"), "region": "한국",
-                "src": "feargreed.co.kr", "link": LINKS["fng_kr"]}
+                "src": "feargreed.co.kr", "link": LINKS["fng_kr"], "threshold": FNG_THRESHOLD}
     return {"value": macro.get("fng"), "rating": macro.get("fng_rating"), "region": "미국",
-            "src": "CNN", "link": LINKS["fng"]}
+            "src": "CNN", "link": LINKS["fng"], "threshold": FNG_THRESHOLD}
 
 
 def analyze_stock(name, ticker, close: pd.Series, macro: dict) -> dict:
@@ -490,7 +633,7 @@ def analyze_stock(name, ticker, close: pd.Series, macro: dict) -> dict:
     fg = fng_for(ticker, macro)
     fng = fg["value"]
     macro_conds = {"vix": None if vix is None else vix >= VIX_THRESHOLD,
-                   "fng": None if fng is None else fng <= FNG_THRESHOLD}
+                   "fng": None if fng is None else fng <= fg["threshold"]}
     macro_ok = all(bool(v) for v in macro_conds.values())  # 조회 실패(None)는 미통과
     n_micro = sum(today["micro"].values())
     n_micro_yday = sum(yday["micro"].values())
@@ -542,7 +685,7 @@ def evaluate(queries=None) -> dict:
             s = analyze_stock(name, ticker, close, macro)
             s["explain"] = explain(s, macro)
             s["guide"] = action_guide(s)
-            s["investing_page"] = investing_page(ticker)
+            s["investing_page"] = None if is_crypto(ticker) else investing_page(ticker)
             stocks.append(s)
         except Exception as e:
             stocks.append({"name": name, "ticker": ticker, "error": str(e)})
@@ -616,15 +759,18 @@ def explain(s: dict, mc: dict) -> dict:
     if f is None:
         out["fng"] = "조회 실패 — 거시 판단을 보류합니다."
     else:
-        band = ("극단적 공포" if f <= 24 else "공포" if f <= 44 else "중립" if f <= 55
-                else "탐욕" if f <= 75 else "극단적 탐욕")
+        if is_crypto(s["ticker"]):  # 업비트 등급 0~19 / 20~39 / 40~59 / 60~79 / 80~100
+            band = ["극단적 공포", "공포", "중립", "탐욕", "극단적 탐욕"][min(int(f // 20), 4)]
+        else:
+            band = ("극단적 공포" if f <= 24 else "공포" if f <= 44 else "중립" if f <= 55
+                    else "탐욕" if f <= 75 else "극단적 탐욕")
         tail = {"극단적 공포": "투자자들이 크게 겁먹은 상태로, 역발상 매수를 고려하는 구간입니다.",
                 "공포": "심리가 위축된 상태로 공포 기준을 충족합니다.",
                 "중립": "심리가 한쪽으로 쏠리지 않았습니다.",
                 "탐욕": "낙관이 커진 상태로, 싸게 살 기회는 적습니다.",
                 "극단적 탐욕": "과열에 가까워 추격 매수를 조심할 때입니다."}[band]
         out["fng"] = f"{s['fng']['region']} 지수 {f:.0f}점, {band}. {tail}" + (
-            " (한국 지수를 못 가져와 미국 CNN 값으로 대신했습니다.)" if "대체" in s["fng"]["src"] else "")
+            f" ({s['fng']['src']})" if "대체" in s["fng"]["src"] else "")
 
     r, m = s["rsi"], s["rsi_min"]
     if r <= RSI_THRESHOLD:
@@ -699,7 +845,9 @@ def explain(s: dict, mc: dict) -> dict:
     if s["trend"] == "장기 하락 추세" and s["macro_ok"] and s["n_micro"]:
         notes.append("200일선 아래의 하락 추세 종목이라 반등 신호가 실패할 위험이 큽니다.")
     if s["ticker"].endswith((".KS", ".KQ")):
-        notes.append("한국 종목도 거시 기준은 미국 VIX·공포지수를 씁니다(세계 시장의 위험 심리).")
+        notes.append("한국 종목의 거시 기준은 미국 VIX와 한국 공포탐욕지수(feargreed.co.kr)입니다.")
+    if is_crypto(s["ticker"]):
+        notes.append("코인은 24시간 거래돼 하루(한국시간 09시 기준) 일봉으로 계산합니다. 변동이 커서 손절 기준을 꼭 지키세요.")
     base = s["ticker"].split(".")[0]
     if base in LEVERAGED:
         notes.append("레버리지 상품이라 지표가 극단까지 자주 갑니다. RSI 25 등 더 엄격한 기준도 고려하세요.")
@@ -712,6 +860,8 @@ LABELS = {"rsi": "RSI 과매도", "osc": "MACD OSC 반등", "macd": "MACD 골든
 
 
 def fmt_price(ticker, v):
+    if is_crypto(ticker):
+        return f"{v:,.0f}원" if v >= 100 else (f"{v:,.2f}원" if v >= 1 else f"{v:.4f}원")
     return f"{v:,.0f}원" if ticker.endswith((".KS", ".KQ")) else f"${v:,.2f}"
 
 
@@ -762,7 +912,7 @@ def build_message(result: dict, html: bool = False, titles=None):
                  f" [거시 필터] {_m(s['macro_ok'])}",
                  f"  {_m(c['vix'])} {A('VIX', LINKS['vix'])} {E(vix_line)}",
                  f"  {_m(c['fng'])} {A('공포탐욕(' + s['fng']['region'] + ')', s['fng']['link'])} "
-                 + (E(f"{s['fng']['value']:.0f} {s['fng']['rating']} (≤{FNG_THRESHOLD}) — {s['fng']['src']}")
+                 + (E(f"{s['fng']['value']:.0f} {s['fng']['rating']} (≤{s['fng']['threshold']:g}) — {s['fng']['src']}")
                     if s["fng"]["value"] is not None else E(f"조회 실패 — {s['fng']['rating']}")),
                  f" [미시 신호] {s['n_micro']}/3 (어제 {s['n_micro_yday']}/3)",
                  f"  {_m(c['rsi'])} {A('RSI', rsi_url(s))} {s['rsi']:.1f}, "
