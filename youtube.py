@@ -26,7 +26,9 @@ CHANNELS = {  # "표시 이름": "채널 ID (UC로 시작)"
 }
 VIDEOS_PER_CHANNEL = 5        # 채널마다 보여줄 최신 영상 수
 INCLUDE_SHORTS = False        # 쇼츠(1분 영상)도 보여줄지
-SUMMARY_MODEL = "claude-haiku-5-5"
+SUMMARY_MODELS = [            # 앞에서부터 시도 (계정에서 못 쓰는 모델이면 다음 것으로)
+    "claude-haiku-5-5", "claude-sonnet-5-5", "claude-haiku-4-5", "claude-sonnet-4-5",
+]
 TRANSCRIPT_MAX_CHARS = 30000  # 요약에 넣을 자막 최대 길이 (비용 조절)
 # ==============================================================
 
@@ -35,8 +37,13 @@ NS = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/sche
       "media": "http://search.yahoo.com/mrss/"}
 
 
-def parse_feed(xml_text: str) -> list:
-    root = ET.fromstring(xml_text)
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def parse_feed(xml) -> list:
+    """xml: bytes 또는 str. 바이트로 받아야 한글 인코딩이 깨지지 않음."""
+    root = ET.fromstring(xml)
     videos = []
     for e in root.findall("a:entry", NS):
         link = e.find("a:link", NS).get("href", "")
@@ -55,32 +62,69 @@ def parse_feed(xml_text: str) -> list:
     return videos
 
 
+def _get_feed(url: str) -> list:
+    r = http.get(url, timeout=15, headers={"User-Agent": UA, "Accept-Language": "ko-KR,ko;q=0.9"},
+                 cookies={"CONSENT": "YES+cb"}, **_HTTP_KW)
+    r.raise_for_status()
+    if not r.content.lstrip().startswith(b"<?xml") and b"<feed" not in r.content[:500]:
+        raise RuntimeError("유튜브가 영상 목록 대신 다른 페이지를 보냈습니다 (접속 제한 가능성)")
+    return parse_feed(r.content)
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_videos(channel_id: str, n: int = VIDEOS_PER_CHANNEL) -> list:
-    """채널의 최신 영상 (30분마다 새로 확인)"""
-    r = http.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}",
-                 timeout=15, **_HTTP_KW)
-    r.raise_for_status()
-    videos = [v for v in parse_feed(r.text) if INCLUDE_SHORTS or not v["short"]]
-    return videos[:n]
+    """채널의 최신 영상 (30분마다 새로 확인). 채널 피드가 안 되면 '업로드 목록' 피드로 재시도."""
+    errors = []
+    for url in (f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}",
+                f"https://www.youtube.com/feeds/videos.xml?playlist_id=UU{channel_id[2:]}"):
+        try:
+            videos = [v for v in _get_feed(url) if INCLUDE_SHORTS or not v["short"]]
+            return videos[:n]
+        except Exception as e:
+            errors.append(f"{type(e).__name__}: {e}")
+    raise RuntimeError(" / ".join(errors))
 
 
 def get_transcript(video_id: str) -> str:
-    """한국어(없으면 영어) 자막 전체 텍스트. 못 가져오면 예외."""
+    """자막 전체 텍스트. 한국어 → 영어 → (있으면) 아무 언어 순. 못 가져오면 예외."""
     from youtube_transcript_api import YouTubeTranscriptApi
-    try:  # youtube-transcript-api 1.x
-        fetched = YouTubeTranscriptApi().fetch(video_id, languages=["ko", "en"])
-        return " ".join(s.text for s in fetched)
-    except AttributeError:  # 0.x
+    api = YouTubeTranscriptApi()
+    try:
+        return " ".join(s.text for s in api.fetch(video_id, languages=["ko", "ko-KR", "en"]))
+    except AttributeError:  # 아주 옛 버전 (0.x)
         return " ".join(s["text"] for s in YouTubeTranscriptApi.get_transcript(video_id, languages=["ko", "en"]))
+    except Exception as first:
+        try:  # 한국어·영어가 없으면 있는 자막 아무거나
+            for t in api.list(video_id):
+                return " ".join(s.text for s in t.fetch())
+        except Exception:
+            pass
+        raise first
 
 
 def api_key():
     try:
         key = st.secrets.get("ANTHROPIC_API_KEY")
-    except Exception:
+    except Exception:  # Secrets 형식 오류 등
         key = None
-    return key or os.getenv("ANTHROPIC_API_KEY")
+    key = key or os.getenv("ANTHROPIC_API_KEY")
+    return key.strip().strip('"').strip("'") if key else None
+
+
+def explain_error(e: Exception) -> str:
+    """요약 오류를 이해하기 쉬운 말로"""
+    name, msg = type(e).__name__, str(e)
+    low = msg.lower()
+    if name in ("AuthenticationError", "PermissionDeniedError") or "x-api-key" in low or "authentication" in low:
+        return ("API 키를 인식하지 못했습니다. Streamlit Secrets의 ANTHROPIC_API_KEY 값이 "
+                "console.anthropic.com에서 발급받은 키(sk-ant-로 시작)와 똑같은지, 앞뒤 공백 없이 따옴표 안에 있는지 확인하세요.")
+    if "credit" in low or "billing" in low or name in ("PaymentRequiredError",) or "spend" in low:
+        return "API 사용 크레딧이 부족하거나 사용 한도에 걸렸습니다. console.anthropic.com의 Billing에서 확인하세요."
+    if name == "NotFoundError" or "model" in low:
+        return "요약 모델을 인식하지 못했습니다. 계정에서 쓸 수 있는 모델이 없는 것 같습니다."
+    if name in ("RateLimitError", "OverloadedError"):
+        return "요청이 몰려 잠시 거절됐습니다. 몇 분 뒤 다시 시도하세요."
+    return f"요약 중 오류가 났습니다 ({name})."
 
 
 @st.cache_data(ttl=7 * 24 * 3600, show_spinner=False)
@@ -101,9 +145,19 @@ def summarize(video_id: str, channel: str, title: str, description: str) -> dict
         f"<{basis}>\n{source}\n</{basis}>"
     )
     import anthropic
-    msg = anthropic.Anthropic(api_key=api_key()).messages.create(
-        model=SUMMARY_MODEL, max_tokens=900, messages=[{"role": "user", "content": prompt}])
-    return {"text": "".join(b.text for b in msg.content if b.type == "text"), "basis": basis}
+    client = anthropic.Anthropic(api_key=api_key())
+    last = None
+    for model in SUMMARY_MODELS:
+        try:
+            msg = client.messages.create(model=model, max_tokens=900,
+                                         messages=[{"role": "user", "content": prompt}])
+            return {"text": "".join(b.text for b in msg.content if b.type == "text"),
+                    "basis": basis, "model": model}
+        except (anthropic.NotFoundError, anthropic.BadRequestError) as e:
+            if "model" not in str(e).lower():
+                raise
+            last = e  # 이 모델을 못 쓰면 다음 모델로
+    raise last
 
 
 def render():
@@ -119,7 +173,9 @@ def render():
         try:
             videos = fetch_videos(cid)
         except Exception as e:
-            st.warning(f"영상 목록을 가져오지 못했습니다: {e}")
+            st.warning("영상 목록을 가져오지 못했습니다. 잠시 뒤 다시 시도하세요.")
+            with st.expander("오류 자세히 보기"):
+                st.code(str(e))
             continue
         if not videos:
             st.info("최근 영상이 없습니다.")
@@ -140,9 +196,12 @@ def render():
                         try:
                             s = summarize(v["id"], channel, v["title"], v["description"])
                             st.markdown(s["text"])
-                            st.caption(f"{s['basis']} 기반 요약 · Claude 작성" if s["basis"] != "없음" else "")
+                            st.caption(f"{s['basis']} 기반 요약 · {s.get('model', 'Claude')}"
+                                       if s["basis"] != "없음" else "")
                         except Exception as e:
-                            st.warning(f"요약하지 못했습니다: {e}")
+                            st.warning(explain_error(e))
+                            with st.expander("오류 자세히 보기"):
+                                st.code(f"{type(e).__name__}: {e}")
                 elif st.button("요약 보기", key=f"yt-{cid}-{v['id']}"):
                     opened.add(v["id"])
                     st.rerun()

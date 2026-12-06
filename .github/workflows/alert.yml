@@ -1,0 +1,37 @@
+name: buy-alert
+on:
+  schedule:
+    # 평일 장중 1시간마다 (UTC 기준)
+    # 00~07시 = 한국 09~16시, 14~21시 = 한국 23~06시(미국 장)
+    - cron: "0 0-7,14-21 * * 1-5"
+  workflow_dispatch:          # Actions 탭의 "Run workflow" 버튼으로 수동 실행
+    inputs:
+      report:
+        description: "알림 조건이 아니어도 현재 상태를 받기"
+        type: boolean
+        default: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt
+      # 지난번 충족 개수 기록 불러오기 (바뀐 것만 알리기 위해)
+      - uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: alert-state-${{ github.run_id }}
+          restore-keys: alert-state-
+      - run: python buy_alert.py ${{ inputs.report && '--report' || '' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          APP_URL: ${{ secrets.APP_URL }}
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: state.json
+          key: alert-state-${{ github.run_id }}
