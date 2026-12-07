@@ -2,8 +2,11 @@
 """
 주식 구매 알림 시스템
 
-판정 구조: '거시 필터' 통과 후 '미시 신호'를 단계별로 확인
-  [거시 필터 — 둘 다 충족해야 통과]
+판정 구조: '거시 기준'(시장 공포)으로 매수 여부를 정하고 '미시 신호'로 비중을 정함
+  [거시 기준 — 2개]
+    0/2 충족: 관망 (매수하지 않음)
+    1/2 충족: 매수 가능 — 종목 신호(RSI·OSC·MACD)가 MICRO_MIN개 이상일 때 들어감
+    2/2 충족: 매수 추천 — 시장 바닥권이라 종목 신호와 상관없이 최소 MACRO_BOTH_MIN_PCT% 분할 매수
     ① VIX (investing.com)               >= VIX_THRESHOLD
     ② 공포탐욕지수                      <= FNG_THRESHOLD   (미국 종목: CNN / 한국 종목: feargreed.co.kr)
   [미시 신호 — 보통 이 순서로 나타남]
@@ -15,8 +18,9 @@
   점수 = 6개 중 충족 개수 (N/6). 6/6 = 강한 매수. 재돌파·이탈 날엔 따로 알림
 
 알림
-  - 매수 알림: 거시 필터 통과 + 미시 신호 MICRO_MIN 개 이상
+  - 매수 알림: 거시 1개 이상 + 미시 신호 MICRO_MIN 개 이상
                (ALERT_ONLY_ON_CHANGE=True면 어제보다 신호가 늘어난 날에만)
+  - 시장 공포 확정 알림: 거시 2개가 모두 충족되는 순간 (긴급)
   - 추세 전환 알림: 가장 최근 거래일에 MACD 골든/데드크로스 발생
 
 금 시세(참고 지표): 국제 금·환율·국내 금으로 금 김치 프리미엄 계산 (점수에는 미포함)
@@ -85,11 +89,13 @@ MA_LONG = 200                 # 장기 이동평균선 (거래일)
 MA_SLOPE_DAYS = 20            # 200일선이 오르는지/내리는지 볼 기간 (거래일)
 MA_RULE = "slope"             # ✅ 기준 — "slope": 200일선이 오르는 중 / "above": 주가가 200일선 위
 # 행동 가이드 (신호 개수 → 진입 비중, 버티기, 손절) — 기본값은 예시이니 본인 기준으로 바꾸세요
-ENTRY_PLAN = {                # 거시 필터 통과 + 종목 신호 MICRO_MIN개 이상일 때,
+ENTRY_PLAN = {                # 거시 1개 이상 + 종목 신호 MICRO_MIN개 이상일 때,
     6: ("강한 매수", 100),    #   점수(N/6) → (신호 강도, 계획 투자금 중 누적 진입 비중 %)
     5: ("매수", 60),
     4: ("분할 매수", 30),
-}                             # 거시 필터는 통과했지만 종목 신호가 모자라면 '관심'(0%), 거시 미통과면 '관망'(0%)
+    3: ("소량 매수", 15),     #   거시 1개 + 종목 신호 2개일 때
+}                             # 거시 1개인데 종목 신호가 모자라면 '관심'(0%), 거시 0개면 '관망'(0%)
+MACRO_BOTH_MIN_PCT = 20       # 거시 2개 모두 충족(시장 바닥권)이면 종목 신호와 상관없이 이만큼은 매수 추천
 DOWNTREND_SIZE_FACTOR = 1.0   # 장기 하락 추세면 진입 비중에 곱할 값 (200일선이 점수에 들어가 기본은 1 = 줄이지 않음)
 STOP_LOOKBACK = 20            # 손절 기준: 최근 며칠 저점 (거래일, 오늘 제외)
 STOP_BUFFER = 3.0             # 손절 기준: 그 저점보다 몇 % 아래
@@ -634,7 +640,9 @@ def analyze_stock(name, ticker, close: pd.Series, macro: dict) -> dict:
     fng = fg["value"]
     macro_conds = {"vix": None if vix is None else vix >= VIX_THRESHOLD,
                    "fng": None if fng is None else fng <= fg["threshold"]}
-    macro_ok = all(bool(v) for v in macro_conds.values())  # 조회 실패(None)는 미통과
+    macro_level = sum(bool(v) for v in macro_conds.values())  # 충족 개수 0~2 (조회 실패 None은 미충족)
+    macro_ok = macro_level >= 1                      # 1개만 맞아도 매수 가능
+    macro_both = macro_level == len(macro_conds)     # 둘 다 맞으면 매수 추천
     n_micro = sum(today["micro"].values())
     n_micro_yday = sum(yday["micro"].values())
     mt = ma_trend(close)
@@ -645,19 +653,25 @@ def analyze_stock(name, ticker, close: pd.Series, macro: dict) -> dict:
     return {**today, **mt, "fng": fg, "name": name, "ticker": ticker, "close_series": close,
             "close": float(close.iloc[-1]), "date": close.index[-1].strftime("%Y-%m-%d"),
             "chg": float(close.iloc[-1] / close.iloc[-2] - 1) * 100,
-            "conds": conds, "macro_ok": macro_ok,
+            "conds": conds, "macro_ok": macro_ok, "macro_level": macro_level,
+            "macro_both": macro_both, "macro_total": len(macro_conds),
             "score": sum(bool(v) for v in conds.values()), "total": len(conds),
             "n_micro": n_micro, "n_micro_yday": n_micro_yday,
             "new_signals": [k for k in today["micro"] if today["micro"][k] and not yday["micro"][k]],
-            "stage": stage_text(macro_ok, macro_conds, n_micro), "buy": buy}
+            "stage": stage_text(macro_level, macro_conds, n_micro), "buy": buy}
 
 
-def stage_text(macro_ok, macro_conds, n_micro):
-    if not macro_ok:
-        if any(v is None for v in macro_conds.values()):
+def stage_text(macro_level, macro_conds, n_micro):
+    tot = len(macro_conds)
+    if macro_level == 0:
+        if all(v is None for v in macro_conds.values()):
             return "판단 보류 — 거시 지표 조회 실패"
         return "관망 — 시장이 공포 구간 아님" + (f" (종목 신호 {n_micro}/3)" if n_micro else "")
-    return STAGES[n_micro]
+    if macro_level == tot:
+        if n_micro < MICRO_MIN:
+            return f"매수 추천 — 시장 공포 확정 (거시 {tot}/{tot}, 종목 신호 {n_micro}/3)"
+        return f"{STAGES[n_micro]} · 시장 공포 확정"
+    return f"{STAGES[n_micro]} (거시 {macro_level}/{tot})"
 
 
 def evaluate(queries=None) -> dict:
@@ -704,9 +718,11 @@ def action_guide(s: dict) -> dict:
     if not s["macro_ok"]:
         label, pct = "관망", 0
     elif s["n_micro"] < MICRO_MIN:
-        label, pct = "관심", 0
+        label, pct = ("매수 추천", MACRO_BOTH_MIN_PCT) if s["macro_both"] else ("관심", 0)
     else:
         label, pct = ENTRY_PLAN.get(s["score"], ("관심", 0))
+        if s["macro_both"] and pct < MACRO_BOTH_MIN_PCT:
+            label, pct = "매수 추천", MACRO_BOTH_MIN_PCT
     downtrend = s["trend"] == "장기 하락 추세"
     if pct and downtrend and DOWNTREND_SIZE_FACTOR < 1:
         pct = round(pct * DOWNTREND_SIZE_FACTOR)
@@ -734,7 +750,7 @@ def action_guide(s: dict) -> dict:
         hold.append("오늘 200일선을 이탈했으니 비중 축소를 검토합니다.")
     if s["rsi"] >= OVERBOUGHT_RSI:
         hold.append(f"RSI {OVERBOUGHT_RSI} 이상 과열이라 일부 차익 실현을 검토할 만합니다.")
-    return {"label": label, "pct": pct, "strong": s["macro_ok"] and s["score"] == s["total"],
+    return {"label": label, "pct": pct, "strong": s["macro_both"] and s["score"] == s["total"],
             "entry": f"계획한 투자금의 누적 {pct}%까지" if pct else "새로 사지 않음",
             "hold": " ".join(hold), "stop": stop, "stop_dist": dist,
             "stop_level": level, "stop_why": why, "stop_broke_today": broke and not broke_y}
@@ -811,8 +827,12 @@ def explain(s: dict, mc: dict) -> dict:
 
     mi = s["micro"]
     if not s["macro_ok"]:
-        nxt = (f"시장이 공포 구간이 아니라 관망합니다. VIX {VIX_THRESHOLD:g} 이상, "
-               f"공포지수 {FNG_THRESHOLD} 이하가 되면 종목 신호를 봅니다.")
+        nxt = (f"시장이 공포 구간이 아니라 관망합니다. VIX {VIX_THRESHOLD:g} 이상 또는 "
+               f"공포지수 {s['fng']['threshold']:g} 이하 중 하나라도 맞으면 종목 신호를 봅니다.")
+    elif s["macro_both"] and s["n_micro"] < MICRO_MIN:
+        nxt = (f"VIX와 공포지수가 모두 공포 기준을 넘어 시장 바닥권입니다. 종목 신호와 상관없이 "
+               f"계획 금액의 {MACRO_BOTH_MIN_PCT}%까지 나눠 사는 것을 추천합니다. "
+               "종목 신호(RSI → OSC → MACD)가 켜지면 비중을 늘립니다.")
     elif all(mi.values()):
         nxt = "세 가지 종목 신호가 모두 켜졌습니다. 미리 정한 분할 매수 계획을 점검할 때입니다."
     elif not mi["rsi"]:
@@ -825,6 +845,9 @@ def explain(s: dict, mc: dict) -> dict:
     if s["ma200"] is not None and not (s["ma_slope_up"] if MA_RULE == "slope" else s["above_ma"]):
         nxt += (" 200일선이 내려가는 중이라 장기 추세는 약합니다." if MA_RULE == "slope"
                 else " 주가가 200일선 아래라 장기 추세는 약합니다.")
+    if s["macro_ok"] and not s["macro_both"]:
+        nxt = (f"거시 기준 {s['macro_level']}/{s['macro_total']}개 충족(부분 공포)이라 "
+               f"종목 신호가 {MICRO_MIN}개 이상일 때만 들어갑니다. " + nxt)
     out["summary"] = nxt
 
     if s["ma200"] is None:
@@ -909,7 +932,9 @@ def build_message(result: dict, html: bool = False, titles=None):
         body += [f"■ {A(s['name'], quote_url(t))} ({E(t)})  {fmt_price(t, s['close'])} "
                  f"{s['chg']:+.1f}% ({s['date']})",
                  f" {s['score']}/{s['total']} 충족 · {E(s['stage'])}",
-                 f" [거시 필터] {_m(s['macro_ok'])}",
+                 f" [거시] {s['macro_level']}/{s['macro_total']} · "
+                 + ("매수 추천 (시장 공포 확정)" if s["macro_both"] else "매수 가능 (부분 충족)"
+                    if s["macro_ok"] else "관망"),
                  f"  {_m(c['vix'])} {A('VIX', LINKS['vix'])} {E(vix_line)}",
                  f"  {_m(c['fng'])} {A('공포탐욕(' + s['fng']['region'] + ')', s['fng']['link'])} "
                  + (E(f"{s['fng']['value']:.0f} {s['fng']['rating']} (≤{s['fng']['threshold']:g}) — {s['fng']['src']}")
@@ -996,6 +1021,10 @@ def collect_events(result: dict, state: dict) -> list:
             tot = s["total"]
             ev.append({"key": f"{t}|{d}|score|{s['score']}", "priority": 4 if up else 3,
                        "title": f"{'⬆️' if up else '⬇️'} {n}: 충족 {prev['score']}/{tot} → {s['score']}/{tot} · {g['label']}"})
+        if s["macro_both"] and (prev or {}).get("macro_level", 0) < s["macro_total"]:
+            ev.append({"key": f"{t}|{d}|macro|both", "priority": 5,
+                       "title": f"🚨 시장 공포 확정: {n} — 거시 {s['macro_total']}/{s['macro_total']} 충족 · "
+                                f"{g['label']} {g['pct']}%"})
         if g["strong"]:
             if not (prev or {}).get("strong"):
                 ev.append({"key": f"{t}|{d}|strong", "priority": 5,
@@ -1025,6 +1054,7 @@ def remember(result: dict, state: dict, sent_events: list):
         if not s.get("error"):
             state["stocks"][s["ticker"]] = {"score": s["score"], "total": s["total"],
                                             "strong": s["guide"]["strong"],
+                                            "macro_level": s["macro_level"],
                                             "stop_level": s["guide"]["stop_level"], "date": s["date"]}
     state["sent"] += [e["key"] for e in sent_events]
 
