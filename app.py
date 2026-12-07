@@ -88,10 +88,15 @@ with tab_signal:
 
     mc = res["macro"]
     with st.expander("신호 개수별 행동 기준표"):
+        st.markdown("**거시 기준(VIX · 공포탐욕지수)** — 0개: 관망 · 1개: 매수 가능(종목 신호 "
+                    f"{ba.MICRO_MIN}개 이상일 때) · **2개: 매수 추천**(종목 신호와 상관없이 최소 "
+                    f"{ba.MACRO_BOTH_MIN_PCT}%)")
         st.dataframe(pd.DataFrame(
             [{"충족": f"{k}/6", "신호 강도": v[0], "진입 비중(누적)": f"{v[1]}%"} for k, v in ba.ENTRY_PLAN.items()]
-            + [{"충족": "시장 공포지만 종목 신호 부족", "신호 강도": "관심", "진입 비중(누적)": "0%"},
-               {"충족": "시장 공포 아님", "신호 강도": "관망", "진입 비중(누적)": "0%"}]),
+            + [{"충족": "거시 2개 · 종목 신호 부족", "신호 강도": "매수 추천",
+                "진입 비중(누적)": f"{ba.MACRO_BOTH_MIN_PCT}%"},
+               {"충족": "거시 1개 · 종목 신호 부족", "신호 강도": "관심", "진입 비중(누적)": "0%"},
+               {"충족": "거시 0개", "신호 강도": "관망", "진입 비중(누적)": "0%"}]),
             hide_index=True, width="stretch")
         st.caption(f"조건 6개: VIX · 공포지수 · RSI · OSC · MACD · 200일선 · 진입은 종목 신호(RSI·OSC·MACD) "
                    f"{ba.MICRO_MIN}개 이상일 때부터 · "
@@ -99,7 +104,7 @@ with tab_signal:
                    "비중은 '이 종목에 쓰기로 정한 금액' 중 누적으로 들어갈 몫입니다.")
     ICON = {True: "✅", False: "❌", None: "⚠️"}
     st.caption(f"기준 시각 {mc['now']:%Y-%m-%d %H:%M:%S} KST · 5분 캐시 · "
-               "순서: 시장 공포(VIX·공포지수) → RSI 과매도 → OSC 반등 → MACD 골든크로스 · 200일선은 장기 추세 확인")
+               "순서: 시장 공포(VIX·공포지수 중 1개면 매수 가능, 2개면 매수 추천) → RSI 과매도 → OSC 반등 → MACD 골든크로스 · 200일선은 장기 추세 확인")
 
     # 금 시세 (참고 지표)
     g = res.get("gold") or {}
@@ -122,8 +127,9 @@ with tab_signal:
     if ok:
         st.dataframe(pd.DataFrame([{
             "종목": s["name"], "가격": ba.fmt_price(s["ticker"], s["close"]), "등락": f"{s['chg']:+.1f}%",
-            "충족": f"{s['score']}/{s['total']}", "단계": s["stage"].split(" — ")[0],
-            "알림": "🟢" if s["buy"] else ""} for s in ok]), hide_index=True, width="stretch")
+            "충족": f"{s['score']}/{s['total']}", "거시": f"{s['macro_level']}/{s['macro_total']}",
+            "단계": s["stage"].split(" — ")[0],
+            "알림": "🟢" if (s["buy"] or s["macro_both"]) else ""} for s in ok]), hide_index=True, width="stretch")
 
     GUIDE = {
         "price": ("**읽는 법:** 파란선이 종가, 주황선이 200일 이동평균선입니다. 주가가 200일선 위면 장기 상승 추세, "
@@ -158,11 +164,17 @@ with tab_signal:
         st.subheader(f"[{s['name']}]({ba.quote_url(s['ticker'])}) · "
                      f"{ba.fmt_price(s['ticker'], s['close'])} ({s['chg']:+.1f}%)")
         st.caption(f"{s['ticker']} · {s['date']} 종가 기준")
-        c1, c2 = st.columns(2)
+        c1, c2, c3 = st.columns(3)
         c1.metric("충족 조건", f"{s['score']} / {s['total']}")
-        c2.metric("현재 단계", s["stage"].split(" — ")[0])
+        c2.metric("거시 (시장 공포)", f"{s['macro_level']} / {s['macro_total']}",
+                  "매수 추천" if s["macro_both"] else "매수 가능" if s["macro_ok"] else "관망",
+                  delta_color="normal" if s["macro_ok"] else "off")
+        c3.metric("현재 단계", s["stage"].split(" — ")[0])
         st.progress(s["score"] / s["total"])
-        (st.success if s["buy"] else st.info)(("🟢 매수 알림 기준 충족 · " if s["buy"] else "") + ex["summary"])
+        if s["macro_both"]:
+            st.error("🚨 **시장 공포 확정** — VIX와 공포탐욕지수가 모두 공포 기준을 넘었습니다. 매수 추천 구간입니다.")
+        (st.success if (s["buy"] or s["macro_both"]) else st.info)(
+            ("🟢 매수 알림 기준 충족 · " if s["buy"] else "") + ex["summary"])
 
         gd = s["guide"]
         with st.container(border=True):
