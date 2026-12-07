@@ -6,8 +6,19 @@
 import pandas as pd
 import streamlit as st
 
+import importlib
+import os
+
 import buy_alert as ba
 import youtube
+
+# 배포 직후 서버 메모리에 예전 buy_alert·youtube가 남아 있으면 새 파일로 다시 읽음
+for _m in (ba, youtube):
+    _mt = os.path.getmtime(_m.__file__)
+    if getattr(_m, "_loaded_mtime", None) != _mt:
+        importlib.reload(_m)
+        _m._loaded_mtime = _mt
+ENGINE_VERSION = ba._loaded_mtime   # 엔진이 바뀌면 저장해 둔 조회 결과도 버림
 
 st.set_page_config(page_title="매수 신호 체크", page_icon="📉", layout="centered")
 st.title("매수 신호 체크")
@@ -77,14 +88,14 @@ with tab_signal:
 
 
     @st.cache_data(ttl=300, show_spinner=False)
-    def load(qs: tuple):
+    def load(qs: tuple, engine_version: float):
         return ba.evaluate(list(qs))
 
 
     if go:
         load.clear()
     with st.spinner("VIX · 공포지수 · 주가 불러오는 중..."):
-        res = load(tuple(queries))
+        res = load(tuple(queries), ENGINE_VERSION)
 
     mc = res["macro"]
     with st.expander("신호 개수별 행동 기준표"):
