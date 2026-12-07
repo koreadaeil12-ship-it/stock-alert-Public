@@ -12,10 +12,18 @@ import youtube
 st.set_page_config(page_title="매수 신호 체크", page_icon="📉", layout="centered")
 st.title("매수 신호 체크")
 
-tab_signal, tab_yt = st.tabs(["📈 매수 신호", "📺 유튜브 요약"])
+tab_signal, tab_yt, tab_manual = st.tabs(["📈 매수 신호", "📺 유튜브 요약", "📖 사용 설명서"])
 
 with tab_yt:
     youtube.render()
+
+with tab_manual:  # 저장소의 README.md를 그대로 보여줌 (GitHub에서 고치면 여기도 바뀜)
+    try:
+        import os
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md"), encoding="utf-8") as f:
+            st.markdown(f.read())
+    except FileNotFoundError:
+        st.info("사용 설명서(README.md)를 찾지 못했습니다.")
 
 with tab_signal:
 
